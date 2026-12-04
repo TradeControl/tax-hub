@@ -162,7 +162,7 @@ Assert(companiesHouseDdl.Contains("CREATE ROLE TaxHubCompaniesHouseApplication",
            "REVOKE SELECT, INSERT, UPDATE, DELETE ON SCHEMA::Tax",
             StringComparison.Ordinal)
        && companiesHouseDdl.Contains(
-           "GRANT SELECT, INSERT ON OBJECT::Tax.CompaniesHousePreparation",
+           "GRANT SELECT, INSERT, UPDATE ON OBJECT::Tax.CompaniesHousePreparation",
            StringComparison.Ordinal)
        && companiesHouseDdl.Contains(
            "GRANT SELECT, INSERT, UPDATE ON OBJECT::Tax.CompaniesHouseConversation",

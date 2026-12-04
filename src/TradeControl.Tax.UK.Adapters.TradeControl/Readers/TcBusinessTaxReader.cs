@@ -16,6 +16,19 @@ public sealed class TcBusinessTaxReader
         _connectionFactory = connectionFactory;
     }
 
+    public async Task<string> ReadActiveCategoryVersionAsync(string connectionString,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = "SELECT CategoryVersionId FROM App.tbOptions;";
+        using var connection = _connectionFactory.Create(connectionString);
+        await SqlHelpers.EnsureOpenAsync(connection, cancellationToken);
+        using var command = new SqlCommand(sql, connection);
+        var value = Convert.ToString(await command.ExecuteScalarAsync(cancellationToken));
+        if (string.IsNullOrWhiteSpace(value))
+            throw new InvalidOperationException("The active Category Tree version could not be resolved.");
+        return value.Trim();
+    }
+
     public async Task<IReadOnlyList<TcBusinessTaxView>> ReadAsync(
         string connectionString,
         string taxSourceCode,
@@ -214,6 +227,49 @@ ORDER BY TagCode;
         };
     }
 
+    public async Task<TcEquityTaxProjection> ReadEquityTaxAsync(
+        string connectionString,
+        DateTime periodEnd,
+        CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+WITH year_bounds AS
+(
+    SELECT period.YearNumber,
+           PeriodEnd = DATEADD(day, -1, DATEADD(month, 1, MAX(period.StartOn)))
+    FROM App.tbYearPeriod AS period
+    GROUP BY period.YearNumber
+)
+SELECT bridge.YearNumber,
+       bounds.PeriodEnd,
+       bridge.BusinessTax
+FROM Cash.vwEquityReconciliationByYear AS bridge
+JOIN year_bounds AS bounds
+  ON bounds.YearNumber = bridge.YearNumber
+WHERE bounds.PeriodEnd = @PeriodEnd;
+""";
+        using var connection = _connectionFactory.Create(connectionString);
+        await SqlHelpers.EnsureOpenAsync(connection, cancellationToken);
+        using var command = new SqlCommand(sql, connection);
+        command.Parameters.AddWithValue("@PeriodEnd", periodEnd.Date);
+        using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            throw new InvalidOperationException(
+                $"No equity reconciliation exists for the financial year ending {periodEnd:yyyy-MM-dd}.");
+
+        var yearNumber = reader.GetInt16(reader.GetOrdinal("YearNumber"));
+        var returnedEnd = SqlHelpers.GetDateTime(reader, "PeriodEnd");
+        var businessTax = SqlHelpers.GetDecimal(reader, "BusinessTax");
+        var canonical = string.Join("|",
+            yearNumber.ToString(CultureInfo.InvariantCulture),
+            returnedEnd.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            businessTax.ToString(CultureInfo.InvariantCulture));
+        var projectionToken = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+
+        return new(yearNumber, returnedEnd, businessTax,
+            new("Cash.vwEquityReconciliationByYear", projectionToken, null));
+    }
+
     public async Task<TcCorporationTaxProjection> ReadCorporationTaxAsync(
         string connectionString,
         DateTime periodStart,
@@ -294,14 +350,35 @@ FROM Cash.fnTaxBizComputation(@PeriodStart, @PeriodEnd);
         };
     }
 
-    public async Task<TcCorporationTaxLiabilityProjection> ReadCorporationTaxLiabilityAsync(
+    public Task<TcCorporationTaxLiabilityProjection> ReadCorporationTaxLiabilityAsync(
         string connectionString,
         DateTime periodStart,
         DateTime periodEnd,
         CancellationToken cancellationToken = default)
+        => ReadCorporationTaxLiabilityCoreAsync(connectionString, periodStart, periodEnd,
+            null, null, cancellationToken);
+
+    public Task<TcCorporationTaxLiabilityProjection> ReadFirstAccountsCorporationTaxLiabilityAsync(
+        string connectionString,
+        DateTime periodStart,
+        DateTime periodEnd,
+        string categoryVersionId,
+        decimal openingLoss,
+        CancellationToken cancellationToken = default)
+        => ReadCorporationTaxLiabilityCoreAsync(connectionString, periodStart, periodEnd,
+            categoryVersionId, openingLoss, cancellationToken);
+
+    private async Task<TcCorporationTaxLiabilityProjection> ReadCorporationTaxLiabilityCoreAsync(
+        string connectionString,
+        DateTime periodStart,
+        DateTime periodEnd,
+        string? categoryVersionId,
+        decimal? openingLoss,
+        CancellationToken cancellationToken)
     {
-        const string sql = """
+        const string annualSql = """
 SELECT PeriodStart, PeriodEnd, JurisdictionCode, TaxSourceCode, ReportingProfileCode,
+       AccountingDepreciation = CONVERT(decimal(38,5), 0),
        TaxableResultBeforeRelief, OpeningLoss, LossCreated, LossUsed, ClosingLoss,
        TaxableTotalProfits, RelevantDistributions, AugmentedProfits, AssociatedCompanyCount,
        MainRate, SmallProfitsRate, MarginalReliefFraction, LowerLimit, UpperLimit,
@@ -312,11 +389,29 @@ FROM Cash.vwTaxCorpLiabilityUK
 WHERE PeriodStart = @PeriodStart
   AND PeriodEnd = @PeriodEnd;
 """;
+        const string firstAccountsSql = """
+SELECT PeriodStart, PeriodEnd, JurisdictionCode, TaxSourceCode, ReportingProfileCode,
+       AccountingDepreciation,
+       TaxableResultBeforeRelief, OpeningLoss, LossCreated, LossUsed, ClosingLoss,
+       TaxableTotalProfits, RelevantDistributions, AugmentedProfits, AssociatedCompanyCount,
+       MainRate, SmallProfitsRate, MarginalReliefFraction, LowerLimit, UpperLimit,
+       AdjustedLowerLimit, AdjustedUpperLimit, TaxBeforeMarginalRelief, MarginalRelief,
+       CorporationTaxChargeable, BusinessTaxAdjustment, TaxDue, CalculationCode,
+       RateFindingCode, ProfileFindingCode, KernelFindingCode, IsAccrualReady, IsFilingReady
+FROM Cash.fnTaxCorpFirstAccountsLiabilityUKByVersion
+    (@CategoryVersionId, @PeriodStart, @PeriodEnd, @OpeningLoss);
+""";
+        var isFirstAccountsSplit = categoryVersionId is not null;
         using var connection = _connectionFactory.Create(connectionString);
         await SqlHelpers.EnsureOpenAsync(connection, cancellationToken);
-        using var command = new SqlCommand(sql, connection);
+        using var command = new SqlCommand(isFirstAccountsSplit ? firstAccountsSql : annualSql, connection);
         command.Parameters.AddWithValue("@PeriodStart", periodStart.Date);
         command.Parameters.AddWithValue("@PeriodEnd", periodEnd.Date);
+        if (isFirstAccountsSplit)
+        {
+            command.Parameters.AddWithValue("@CategoryVersionId", categoryVersionId!);
+            command.Parameters.AddWithValue("@OpeningLoss", openingLoss!.Value);
+        }
         using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
             throw new InvalidOperationException(
@@ -332,6 +427,7 @@ WHERE PeriodStart = @PeriodStart
             JurisdictionCode = SqlHelpers.GetString(reader, "JurisdictionCode"),
             TaxSourceCode = SqlHelpers.GetString(reader, "TaxSourceCode"),
             ReportingProfileCode = SqlHelpers.GetString(reader, "ReportingProfileCode"),
+            AccountingDepreciation = SqlHelpers.GetDecimal(reader, "AccountingDepreciation"),
             TaxableResultBeforeRelief = SqlHelpers.GetDecimal(reader, "TaxableResultBeforeRelief"),
             OpeningLoss = SqlHelpers.GetDecimal(reader, "OpeningLoss"),
             LossCreated = SqlHelpers.GetDecimal(reader, "LossCreated"),
@@ -366,6 +462,7 @@ WHERE PeriodStart = @PeriodStart
             projection.PeriodStart.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             projection.PeriodEnd.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             projection.JurisdictionCode, projection.TaxSourceCode, projection.ReportingProfileCode,
+            projection.AccountingDepreciation,
             projection.TaxableResultBeforeRelief, projection.OpeningLoss, projection.LossCreated,
             projection.LossUsed, projection.ClosingLoss, projection.TaxableTotalProfits,
             projection.RelevantDistributions, projection.AugmentedProfits, projection.AssociatedCompanyCount,
@@ -379,6 +476,9 @@ WHERE PeriodStart = @PeriodStart
             ? formattable.ToString(null, CultureInfo.InvariantCulture)
             : value?.ToString() ?? string.Empty));
         var token = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
-        return projection with { Versions = [new("Cash.vwTaxCorpLiabilityUK", token, null)] };
+        var source = isFirstAccountsSplit
+            ? "Cash.fnTaxCorpFirstAccountsLiabilityUKByVersion"
+            : "Cash.vwTaxCorpLiabilityUK";
+        return projection with { Versions = [new(source, token, null)] };
     }
 }

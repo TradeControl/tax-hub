@@ -1,3 +1,4 @@
+using System.Globalization;
 using TradeControl.Tax.UK.Adapters.TradeControl.Data;
 using TradeControl.Tax.UK.Application.DataProvision;
 using TradeControl.Tax.UK.Company.Statutory;
@@ -8,6 +9,9 @@ public sealed class TcCorporationTaxSourceReader : ICorporationTaxSource
 {
     private const string AccountsSource = "UK-CO-ACCTS-2026";
     private const string CorporationTaxSource = "UK-CO-CT-2026";
+    private const string IncorporationDateSetting = "COMPANY-INCORPORATION-DATE";
+    private const string StatutoryAccountsReportingType = "STATUTORY-ACCOUNTS";
+    private const string CompaniesHouseAuthority = "COMPANIES-HOUSE";
     private readonly string _connectionString;
     private readonly TcStatutoryContextReader _contextReader;
     private readonly TcBusinessTaxReader _taxReader;
@@ -33,8 +37,28 @@ public sealed class TcCorporationTaxSourceReader : ICorporationTaxSource
         Require(request.ReviewedInput.Periods.Count == allocatedPeriods.Count,
             "Reviewed Corporation Tax inputs are required for every allocated Corporation Tax period.");
 
+        var accountsProfile = context.Profiles.FirstOrDefault(value =>
+            value.ReportingTypeCode == StatutoryAccountsReportingType
+            && value.AuthorityCode == CompaniesHouseAuthority);
+        var incorporationDate = context.Settings
+            .Where(value => value.ProfileCode == accountsProfile?.ProfileCode
+                && value.SettingCode == IncorporationDateSetting)
+            .Select(value => DateOnly.TryParseExact(value.DisplayValue, "yyyy-MM-dd",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed)
+                ? parsed : (DateOnly?)null)
+            .SingleOrDefault();
+        var useIncorporationCalculation = incorporationDate == accountsPeriod.Start;
+        if (accountsPeriod.End.DayNumber - accountsPeriod.Start.DayNumber + 1 > 366
+            && !useIncorporationCalculation)
+            throw new InvalidOperationException(
+                "A long Corporation Tax accounts period is supported only for first accounts beginning on the reviewed incorporation date.");
+        var categoryVersionId = useIncorporationCalculation
+            ? await _taxReader.ReadActiveCategoryVersionAsync(_connectionString, cancellationToken)
+            : null;
+
         var versions = context.Identity.Versions.Concat(context.Profiles.Select(value => value.Version)).ToList();
         var periods = new List<CorporationTaxPeriodSource>();
+        decimal openingLoss = 0m;
         foreach (var period in allocatedPeriods)
         {
             var reviewed = request.ReviewedInput.Periods.SingleOrDefault(value => value.Period == period)
@@ -46,10 +70,17 @@ public sealed class TcCorporationTaxSourceReader : ICorporationTaxSource
                 period.Start.ToDateTime(TimeOnly.MinValue), exclusiveEnd, cancellationToken);
             var tax = await _taxReader.ReadCumulativeAsync(_connectionString, CorporationTaxSource,
                 period.Start.ToDateTime(TimeOnly.MinValue), exclusiveEnd, cancellationToken);
-            var computation = await _taxReader.ReadCorporationTaxAsync(_connectionString,
-                period.Start.ToDateTime(TimeOnly.MinValue), exclusiveEnd, cancellationToken);
-            var liability = await _taxReader.ReadCorporationTaxLiabilityAsync(_connectionString,
-                period.Start.ToDateTime(TimeOnly.MinValue), period.End.ToDateTime(TimeOnly.MinValue), cancellationToken);
+            var computation = useIncorporationCalculation
+                ? null
+                : await _taxReader.ReadCorporationTaxAsync(_connectionString,
+                    period.Start.ToDateTime(TimeOnly.MinValue), exclusiveEnd, cancellationToken);
+            var liability = useIncorporationCalculation
+                ? await _taxReader.ReadFirstAccountsCorporationTaxLiabilityAsync(_connectionString,
+                    period.Start.ToDateTime(TimeOnly.MinValue), period.End.ToDateTime(TimeOnly.MinValue),
+                    categoryVersionId!, openingLoss, cancellationToken)
+                : await _taxReader.ReadCorporationTaxLiabilityAsync(_connectionString,
+                    period.Start.ToDateTime(TimeOnly.MinValue), period.End.ToDateTime(TimeOnly.MinValue),
+                    cancellationToken);
             Require(accounts.ValidationStatus == TcTaxValidationStatus.Ready, "The accounts projection is not ready for Corporation Tax.");
             Require(tax.ValidationStatus == TcTaxValidationStatus.Ready, "The Corporation Tax projection is not ready.");
             Require(liability.RateFindingCode is null, liability.RateFindingCode
@@ -60,11 +91,12 @@ public sealed class TcCorporationTaxSourceReader : ICorporationTaxSource
                 ?? "The Corporation Tax liability calculation is invalid.");
             Require(liability.IsFilingReady,
                 "The Corporation Tax liability is not filing-ready.");
-            Require(liability.TaxDue == Math.Max(0m, computation.StatementTaxDue),
-                "The reviewed Corporation Tax liability does not reconcile to Cash.vwTaxBizStatement.");
+            if (computation is not null)
+                Require(liability.TaxDue == Math.Max(0m, computation.StatementTaxDue),
+                    "The reviewed Corporation Tax liability does not reconcile to Cash.vwTaxBizStatement.");
             versions.AddRange(accounts.Versions);
             versions.AddRange(tax.Versions);
-            versions.AddRange(computation.Versions);
+            if (computation is not null) versions.AddRange(computation.Versions);
             versions.AddRange(liability.Versions);
 
             decimal Value(TcCumulativeProjection projection, string tag) => projection.Values.Single(value =>
@@ -77,15 +109,18 @@ public sealed class TcCorporationTaxSourceReader : ICorporationTaxSource
                 new(value, StatutoryValueState.Derived, "CO4-Computation", accounts.Versions.Concat(tax.Versions).ToArray());
 
             var turnover = Value(accounts, "IncomeStatement.Turnover");
-            var depreciationExpense = Value(tax, "AddBacks.AccountingDepreciation");
+            var depreciationExpense = useIncorporationCalculation
+                ? liability.AccountingDepreciation
+                : Value(tax, "AddBacks.AccountingDepreciation");
             var profitBridge = CorporationTaxProfitBridge.Create(
                 turnover,
                 Value(accounts, "IncomeStatement.OtherIncome"),
                 Value(accounts, "IncomeStatement.CostOfSales"),
                 Value(accounts, "IncomeStatement.AdministrativeExpenses"),
                 depreciationExpense);
-            Require(profitBridge.AdjustedProfitBeforeOtherTaxAdjustments == computation.NetProfit,
-                "The accounting profit and depreciation add-back do not reconcile to Cash.vwTaxBizTotalsByPeriod net profit.");
+            if (computation is not null)
+                Require(profitBridge.AdjustedProfitBeforeOtherTaxAdjustments == computation.NetProfit,
+                    "The accounting profit and depreciation add-back do not reconcile to Cash.vwTaxBizTotalsByPeriod net profit.");
             var addBacks = new List<StatutorySourceValue<TaxAdjustmentDraft>>
             {
                 new(new("Accounting depreciation", profitBridge.DepreciationAddBack), StatutoryValueState.Source, "TradeControl", tax.Versions)
@@ -96,7 +131,11 @@ public sealed class TcCorporationTaxSourceReader : ICorporationTaxSource
                 new StatutorySourceValue<TaxAdjustmentDraft>(value, StatutoryValueState.ReviewedFilingInput, "SubmissionOperator", [])).ToList();
             if (liability.RelevantDistributions != 0m)
                 deductions.Insert(0, new(new("Relevant distributions", liability.RelevantDistributions),
-                    StatutoryValueState.Source, "Cash.vwTaxCorpLiabilityUK", liability.Versions));
+                    StatutoryValueState.Source,
+                    useIncorporationCalculation
+                        ? "Cash.fnTaxCorpFirstAccountsLiabilityUKByVersion"
+                        : "Cash.vwTaxCorpLiabilityUK",
+                    liability.Versions));
             var adjustedProfit = profitBridge.AccountingProfitBeforeTax + addBacks.Sum(value => value.Value.Amount)
                 - deductions.Sum(value => value.Value.Amount)
                 - reviewed.CapitalAllowances.WritingDownAllowance
@@ -146,16 +185,27 @@ public sealed class TcCorporationTaxSourceReader : ICorporationTaxSource
                 addBacks,
                 deductions,
                 new(reviewed.CapitalAllowances, StatutoryValueState.ReviewedFilingInput, "SubmissionOperator", []),
-                new(lossRelief, StatutoryValueState.Source, "Cash.vwTaxLossesCarriedForward", computation.Versions),
+                new(lossRelief, StatutoryValueState.Source,
+                    useIncorporationCalculation
+                        ? "Cash.fnTaxCorpFirstAccountsLiabilityUKByVersion"
+                        : "Cash.vwTaxLossesCarriedForward",
+                    computation?.Versions ?? liability.Versions),
                 Reviewed(reviewed.ChargeableGains),
                 Derived(taxableProfits),
-                new(liabilitySource, StatutoryValueState.Source, "Cash.vwTaxCorpLiabilityUK", liability.Versions),
+                new(liabilitySource, StatutoryValueState.Source,
+                    useIncorporationCalculation
+                        ? "Cash.fnTaxCorpFirstAccountsLiabilityUKByVersion"
+                        : "Cash.vwTaxCorpLiabilityUK",
+                    liability.Versions),
                 Source(chargeable, liability.Versions),
                 Reviewed(reviewed.OtherReliefs),
                 Derived(payable),
-                Source(Math.Abs(computation.StatementTaxPaid), computation.Versions),
-                Source(computation.StatementBalance, computation.Versions),
+                Source(computation is null ? 0m : Math.Abs(computation.StatementTaxPaid),
+                    computation?.Versions ?? liability.Versions),
+                Source(computation?.StatementBalance ?? liability.TaxDue,
+                    computation?.Versions ?? liability.Versions),
                 new(reviewed.LoansToParticipators, StatutoryValueState.ReviewedFilingInput, "SubmissionOperator", [])));
+            openingLoss = liability.ClosingLoss;
         }
 
         var input = request.ReviewedInput;

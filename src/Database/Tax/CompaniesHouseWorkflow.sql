@@ -142,7 +142,7 @@ GO
 
 REVOKE SELECT, INSERT, UPDATE, DELETE ON SCHEMA::Tax
     FROM TaxHubCompaniesHouseApplication;
-GRANT SELECT, INSERT ON OBJECT::Tax.CompaniesHousePreparation
+GRANT SELECT, INSERT, UPDATE ON OBJECT::Tax.CompaniesHousePreparation
     TO TaxHubCompaniesHouseApplication;
 GRANT SELECT, INSERT ON OBJECT::Tax.CompaniesHouseApproval
     TO TaxHubCompaniesHouseApplication;
@@ -158,7 +158,7 @@ IF DATABASE_PRINCIPAL_ID(N'tradecontrol_tax_workflow_runtime') IS NOT NULL
 BEGIN
     REVOKE SELECT, INSERT, UPDATE, DELETE ON SCHEMA::Tax
         FROM tradecontrol_tax_workflow_runtime;
-    GRANT SELECT, INSERT ON OBJECT::Tax.CompaniesHousePreparation
+    GRANT SELECT, INSERT, UPDATE ON OBJECT::Tax.CompaniesHousePreparation
         TO tradecontrol_tax_workflow_runtime;
     GRANT SELECT, INSERT ON OBJECT::Tax.CompaniesHouseApproval
         TO tradecontrol_tax_workflow_runtime;

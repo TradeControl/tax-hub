@@ -19,6 +19,15 @@ if (args.Contains("--offline", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+var asOfArgument = args.FirstOrDefault(argument =>
+    argument.StartsWith("--as-of=", StringComparison.OrdinalIgnoreCase));
+var asOfDate = DateOnly.FromDateTime(DateTime.Today);
+if (asOfArgument is not null
+    && !DateOnly.TryParseExact(asOfArgument["--as-of=".Length..], "yyyy-MM-dd", out asOfDate))
+{
+    throw new InvalidOperationException("--as-of must use the yyyy-MM-dd format.");
+}
+
 var connectionString = Environment.GetEnvironmentVariable("TC_NODE_CONTEXT");
 if (string.IsNullOrWhiteSpace(connectionString))
     throw new InvalidOperationException("TC_NODE_CONTEXT must be supplied by the local secret-backed test runner.");
@@ -42,7 +51,7 @@ using (var connection = factory.Create(connectionString))
 }
 
 var source = new TcStatutoryContextReader(factory, connectionString);
-var snapshot = await source.ReadAsync(DateOnly.FromDateTime(DateTime.Today));
+var snapshot = await source.ReadAsync(asOfDate);
 var findings = StatutoryContextVerifier.Verify(snapshot);
 Assert(findings.Count == 0,
     "Statutory context findings: " + string.Join(", ", findings.Select(item => item.Code)));
@@ -71,7 +80,7 @@ if (args.Contains("--corporation-tax-profit", StringComparer.OrdinalIgnoreCase))
 
     var corporationTaxSource = await new TcCorporationTaxSourceReader(factory, connectionString).ReadAsync(new(
         period.End,
-        DateOnly.FromDateTime(DateTime.Today),
+        asOfDate,
         period,
         new(snapshot.Identity.CompanyNumber, "1234567890",
             [new(period, [], [], new(0m, 0m, 0m), 0m, 0m, 0m, null)],
@@ -86,13 +95,13 @@ if (args.Contains("--corporation-tax-profit", StringComparer.OrdinalIgnoreCase))
         && corporationTaxPeriod.LossRelief.Value.CarriedForward == 0m,
         "The profit-making submission unexpectedly contains a loss movement.");
     await AssertRejectedAsync(() => new TcCorporationTaxSourceReader(factory, connectionString).ReadAsync(new(
-        period.End, DateOnly.FromDateTime(DateTime.Today), period,
+        period.End, asOfDate, period,
         new(snapshot.Identity.CompanyNumber, "1234567890",
             [new(period, [new("Unsupported add-back", 1m)], [], new(0m, 0m, 0m), 0m, 0m, 0m, null)],
             "Synthetic Director", period.End.AddDays(30)))),
         "An irreconcilable reviewed add-back was accepted.");
     await AssertRejectedAsync(() => new TcCorporationTaxSourceReader(factory, connectionString).ReadAsync(new(
-        period.End, DateOnly.FromDateTime(DateTime.Today), period,
+        period.End, asOfDate, period,
         new(snapshot.Identity.CompanyNumber, "1234567890",
             [new(period, [], [], new(0m, 0m, 0m), 1m, 0m, 0m, null)],
             "Synthetic Director", period.End.AddDays(30)))),
@@ -125,7 +134,7 @@ if (args.Contains("--corporation-tax-loss", StringComparer.OrdinalIgnoreCase))
 
     var corporationTaxSource = await new TcCorporationTaxSourceReader(factory, connectionString).ReadAsync(new(
         period.End,
-        DateOnly.FromDateTime(DateTime.Today),
+        asOfDate,
         period,
         new(snapshot.Identity.CompanyNumber, "1234567890",
             [new(period, [], [], new(0m, 0m, 0m), 0m, 0m, 0m, null)],
@@ -140,7 +149,7 @@ if (args.Contains("--corporation-tax-loss", StringComparer.OrdinalIgnoreCase))
         "The submission loss schedule does not preserve the statement-derived brought-forward loss.");
     _ = new CorporationTaxPopulator().Populate(corporationTaxSource).Single();
     _ = await new TcCompanyStatutorySourceReader(factory, connectionString).ReadAsync(new(
-        DateOnly.FromDateTime(DateTime.Today), period, null, false,
+        asOfDate, period, null, false,
         new(snapshot.Identity.CompanyNumber, true, true, 0m, null,
             null, null, null, [], [],
             period.End.AddDays(30), "DIRECTOR-1", "Synthetic Director")));
@@ -195,7 +204,7 @@ if (snapshot.Identity.BusinessTaxTypeCode == 0)
         "A submission period override was not recorded as an operator value.");
 
     var companySource = await new TcCompanyStatutorySourceReader(factory, connectionString).ReadAsync(
-        new(DateOnly.FromDateTime(DateTime.Today), null, null, false,
+        new(asOfDate, null, null, false,
             new("12345678", true, true, 0m, 0m,
                 null, null, null, [], [], defaults.Period.Value.End.AddDays(30), "DIRECTOR-1", "Synthetic Director")));
     var systemControlledPresentationAmounts = new[]
@@ -221,13 +230,45 @@ if (snapshot.Identity.BusinessTaxTypeCode == 0)
         && companySource.IncomeStatement.AdministrativeExpenses.Current.Value == Projected("IncomeStatement.AdministrativeExpenses"),
         "The company source did not preserve the SQL projection's exclusive PayTo boundary.");
 
+    const decimal currentTaxCharge = 123.45m;
+    const decimal comparativeTaxCharge = 67.89m;
+    var taxAdjustedCompanySource = await new TcCompanyStatutorySourceReader(factory, connectionString).ReadAsync(
+        new(asOfDate, null, null, false,
+            new("12345678", true, true, currentTaxCharge, comparativeTaxCharge,
+                null, null, null, [], [], defaults.Period.Value.End.AddDays(30), "DIRECTOR-1", "Synthetic Director")));
+    Assert(taxAdjustedCompanySource.BalanceSheet.CreditorsDueWithinOneYear.Current.Value
+            == companySource.BalanceSheet.CreditorsDueWithinOneYear.Current.Value + currentTaxCharge
+        && taxAdjustedCompanySource.BalanceSheet.CreditorsDueWithinOneYear.Comparative!.Value
+            == companySource.BalanceSheet.CreditorsDueWithinOneYear.Comparative!.Value + comparativeTaxCharge,
+        "The change in reviewed Corporation Tax was not accrued once into current creditors.");
+    Assert(taxAdjustedCompanySource.BalanceSheet.NetAssetsLiabilities.Current.Value
+            == companySource.BalanceSheet.NetAssetsLiabilities.Current.Value - currentTaxCharge
+        && taxAdjustedCompanySource.BalanceSheet.NetAssetsLiabilities.Comparative!.Value
+            == companySource.BalanceSheet.NetAssetsLiabilities.Comparative!.Value - comparativeTaxCharge,
+        "The Corporation Tax accrual did not reduce current and comparative net assets.");
+    Assert(taxAdjustedCompanySource.BalanceSheet.CapitalAndReserves.Current.Value
+            == taxAdjustedCompanySource.BalanceSheet.NetAssetsLiabilities.Current.Value
+        && taxAdjustedCompanySource.BalanceSheet.CapitalAndReserves.Comparative!.Value
+            == taxAdjustedCompanySource.BalanceSheet.NetAssetsLiabilities.Comparative!.Value,
+        "The Corporation Tax accrual broke the statutory equity bridge.");
+    Assert(taxAdjustedCompanySource.IncomeStatement.ProfitLossForPeriod.Current.Value
+            == companySource.IncomeStatement.ProfitLossForPeriod.Current.Value - currentTaxCharge
+        && taxAdjustedCompanySource.IncomeStatement.ProfitLossForPeriod.Comparative!.Value
+            == companySource.IncomeStatement.ProfitLossForPeriod.Comparative!.Value - comparativeTaxCharge,
+        "The reviewed Corporation Tax charge was not applied consistently to statutory profit.");
+
+    var reviewedLiability = await new TcBusinessTaxReader(factory).ReadCorporationTaxLiabilityAsync(
+        connectionString,
+        defaults.Period.Value.Start.ToDateTime(TimeOnly.MinValue),
+        defaults.Period.Value.End.ToDateTime(TimeOnly.MinValue));
+
     var corporationTaxSource = await new TcCorporationTaxSourceReader(factory, connectionString).ReadAsync(new(
         defaults.Period.Value.End,
-        DateOnly.FromDateTime(DateTime.Today),
+        asOfDate,
         defaults.Period.Value,
         new("12345678", "1234567890",
             [new(defaults.Period.Value, [], [], new(0m, 0m, 0m),
-                0m, 0m, 0m, null)],
+                reviewedLiability.LossUsed, 0m, 0m, null)],
             "Synthetic Director", defaults.Period.Value.End.AddDays(30))));
     var corporationTaxPeriod = corporationTaxSource.CorporationTaxPeriods.Single();
     Assert(corporationTaxPeriod.Turnover.Value == companySource.IncomeStatement.Turnover.Current.Value,
@@ -242,10 +283,6 @@ if (snapshot.Identity.BusinessTaxTypeCode == 0)
         connectionString,
         corporationTaxPeriod.Period.Start.ToDateTime(TimeOnly.MinValue),
         corporationTaxPeriod.Period.End.AddDays(1).ToDateTime(TimeOnly.MinValue));
-    var reviewedLiability = await new TcBusinessTaxReader(factory).ReadCorporationTaxLiabilityAsync(
-        connectionString,
-        corporationTaxPeriod.Period.Start.ToDateTime(TimeOnly.MinValue),
-        corporationTaxPeriod.Period.End.ToDateTime(TimeOnly.MinValue));
     Assert(corporationTaxPeriod.Liability.State == StatutoryValueState.Source
         && corporationTaxPeriod.Liability.Value.MainRate == reviewedLiability.MainRate
         && corporationTaxPeriod.Liability.Value.SmallProfitsRate == reviewedLiability.SmallProfitsRate

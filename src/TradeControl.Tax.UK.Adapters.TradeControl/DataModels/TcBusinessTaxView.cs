@@ -62,6 +62,12 @@ public sealed class TcBalanceSheetProjectionValue
     public decimal? StatutoryAmount { get; init; }
 }
 
+public sealed record TcEquityTaxProjection(
+    int YearNumber,
+    DateTime PeriodEnd,
+    decimal BusinessTax,
+    SourceVersion Version);
+
 public sealed class TcCumulativeProjectionValue
 {
     public string TagCode { get; init; } = string.Empty;
@@ -95,6 +101,7 @@ public sealed record TcCorporationTaxLiabilityProjection
     public string JurisdictionCode { get; init; } = string.Empty;
     public string TaxSourceCode { get; init; } = string.Empty;
     public string ReportingProfileCode { get; init; } = string.Empty;
+    public decimal AccountingDepreciation { get; init; }
     public decimal TaxableResultBeforeRelief { get; init; }
     public decimal OpeningLoss { get; init; }
     public decimal LossCreated { get; init; }

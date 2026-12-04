@@ -41,6 +41,10 @@ public sealed class TcCompanyStatutorySourceReader : ICompanyStatutorySource
             _connectionString, AccountsSource, current.End.ToDateTime(TimeOnly.MinValue), cancellationToken);
         var comparativeBalance = comparative is null ? null : await _taxReader.ReadBalanceSheetAsync(
             _connectionString, AccountsSource, comparative.End.ToDateTime(TimeOnly.MinValue), cancellationToken);
+        var currentEquityTax = await _taxReader.ReadEquityTaxAsync(
+            _connectionString, current.End.ToDateTime(TimeOnly.MinValue), cancellationToken);
+        var comparativeEquityTax = comparative is null ? null : await _taxReader.ReadEquityTaxAsync(
+            _connectionString, comparative.End.ToDateTime(TimeOnly.MinValue), cancellationToken);
 
         RequireReady(currentIncome.ValidationStatus, "current income statement");
         RequireReady(currentBalance.ValidationStatus, "current balance sheet");
@@ -54,6 +58,8 @@ public sealed class TcCompanyStatutorySourceReader : ICompanyStatutorySource
             .Concat(comparativeIncome?.Versions ?? [])
             .Concat(currentBalance.Versions)
             .Concat(comparativeBalance?.Versions ?? [])
+            .Append(currentEquityTax.Version)
+            .Concat(comparativeEquityTax is null ? [] : [comparativeEquityTax.Version])
             .Distinct()
             .ToArray();
         var reviewed = request.ReviewedInput;
@@ -102,8 +108,18 @@ public sealed class TcCompanyStatutorySourceReader : ICompanyStatutorySource
         decimal? PB(string tag) => comparativeBalance is null ? null : Balance(comparativeBalance, tag);
         var fixedAssets = Pair(CB("BalanceSheet.FixedAssets"), PB("BalanceSheet.FixedAssets"), currentBalance.Versions, comparativeBalance?.Versions);
         var currentAssets = Pair(CB("BalanceSheet.CurrentAssets"), PB("BalanceSheet.CurrentAssets"), currentBalance.Versions, comparativeBalance?.Versions);
-        var creditorsWithin = Pair(CB("BalanceSheet.CreditorsDueWithinOneYear"), PB("BalanceSheet.CreditorsDueWithinOneYear"), currentBalance.Versions, comparativeBalance?.Versions);
+        var nativeCreditorsWithin = Pair(CB("BalanceSheet.CreditorsDueWithinOneYear"), PB("BalanceSheet.CreditorsDueWithinOneYear"), currentBalance.Versions, comparativeBalance?.Versions);
         var creditorsAfter = Pair(CB("BalanceSheet.CreditorsDueAfterOneYear"), PB("BalanceSheet.CreditorsDueAfterOneYear"), currentBalance.Versions, comparativeBalance?.Versions);
+        // The native balance sheet may already reflect some or all of the Corporation Tax charge
+        // through tax payments. Accrue only the difference between the reviewed charge and the tax
+        // already recognised by the equity bridge. This filing-boundary adjustment does not post or
+        // mutate a transaction, and therefore cannot disturb the live cash or planning statements.
+        var creditorsWithin = DerivedPair(
+            nativeCreditorsWithin.Current.Value + reviewed.TaxOnProfit - currentEquityTax.BusinessTax,
+            comparative is null
+                ? null
+                : nativeCreditorsWithin.Comparative!.Value + (reviewed.ComparativeTaxOnProfit ?? 0m)
+                  - comparativeEquityTax!.BusinessTax);
         // Trade Control's native balances already include prepayments, accruals and provisions.
         // The current filing profile does not split them into extra statement lines: doing so from
         // an operator-entered value would count the same accounting fact twice and break the bridge.
