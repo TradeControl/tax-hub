@@ -11,8 +11,27 @@ internal static class CorporationTaxPopulationTests
             && populated.Computation.Liability.RelevantDistributions == 10000m
             && populated.Computation.Liability.AugmentedProfits == 110000m,
             "The reviewed marginal-relief facts were not carried into the computation.");
+        Assert(populated.Return.SupplementaryPageA is null,
+            "CT600A was populated when the reviewed period had no participator-loan schedule.");
 
         var period = source.CorporationTaxPeriods.Single();
+        var loans = new LoansToParticipatorsDraft(10000m, 3375m, 3375m);
+        var withLoans = period with
+        {
+            LoansToParticipators = period.LoansToParticipators with { Value = loans }
+        };
+        var populatedWithLoans = new CorporationTaxPopulator().Populate(source with
+        {
+            CorporationTaxPeriods = [withLoans]
+        }).Single();
+        Assert(populatedWithLoans.Return.SupplementaryPageA is
+            {
+                LoansOutstandingAtPeriodEnd: 10000m,
+                TaxChargeable: 3375m,
+                TaxPaid: 3375m
+            },
+            "The reviewed participator-loan schedule was not carried into CT600A.");
+
         var provisional = period with
         {
             Liability = period.Liability with
