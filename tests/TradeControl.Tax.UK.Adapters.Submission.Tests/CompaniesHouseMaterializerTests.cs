@@ -112,6 +112,46 @@ internal static class CompaniesHouseMaterializerTests
                 .AsSpan().SequenceEqual(retainedAccounts.Content.AsSpan()),
             "Retained approved evidence did not materialise with only transport-owned identity and credentials changed.");
 
+        const string livePresenterId = "E0000000001";
+        const string livePresenterAuthentication = "SYNTHETIC-LIVE-AUTHENTICATION";
+        var liveSettingsPath = Path.Combine(root, "companies-house-live.json");
+        await File.WriteAllTextAsync(liveSettingsPath, JsonSerializer.Serialize(new
+        {
+            livePresenterId,
+            livePresenterAuthentication,
+            livePackageReference = "9876",
+            companyAuthentication
+        }));
+        var liveProvider = new JsonFileSecretProvider(liveSettingsPath,
+            CompaniesHouseSecretReferences.JsonProperties);
+        var liveMaterializer = new CompaniesHouseEnvelopeMaterializer(liveProvider);
+        var liveMaterialized = await liveMaterializer.MaterializeRetainedLiveAsync(
+            reviewPreview, reviewPreviewSha, retainedAccounts.Content.ToArray(), retainedAccounts.Sha256,
+            "L00001", "2026122100000001");
+        var liveXmlText = Encoding.UTF8.GetString(liveMaterialized.Content.AsSpan());
+        var liveDocument = XDocument.Parse(liveXmlText);
+        Assert(liveDocument.Descendants(govTalk + "GatewayTest").Single().Value == "0"
+            && liveDocument.Descendants(form + "PackageReference").Single().Value == "9876"
+            && liveDocument.Descendants(form + "CompanyAuthenticationCode").Single().Value
+                == companyAuthentication
+            && liveDocument.Descendants(form + "SubmissionNumber").Single().Value == "L00001",
+            "Live materialisation did not pin GatewayTest 0, the live package reference and company authority.");
+        Assert(liveDocument.Descendants(govTalk + "SenderID").Single().Value == Md5(livePresenterId)
+            && liveDocument.Descendants(govTalk + "Value").Single().Value
+                == Md5(livePresenterAuthentication)
+            && !liveXmlText.Contains(livePresenterId, StringComparison.Ordinal)
+            && !liveXmlText.Contains(livePresenterAuthentication, StringComparison.Ordinal),
+            "Live presenter credentials were not protected at final materialisation.");
+
+        var liveStatusRequest = await liveMaterializer.MaterializeStatusRequestLiveAsync(
+            CompaniesHouseStatusQueryScope.Submission, "2026122100000002", submissionNumber: "L00001");
+        var liveStatusDocument = XDocument.Parse(Encoding.UTF8.GetString(liveStatusRequest.Content.AsSpan()));
+        Assert(liveStatusDocument.Descendants(govTalk + "GatewayTest").Single().Value == "0"
+            && liveStatusDocument.Descendants(XName.Get("PresenterID",
+                    CompaniesHouseEnvelopeSerializer.StatusNamespace))
+                .Single().Value == livePresenterId,
+            "Live status polling did not use the live presenter identity with GatewayTest 0.");
+
         var statusRequest = await new CompaniesHouseEnvelopeMaterializer(provider)
             .MaterializeStatusRequestTestAsync(CompaniesHouseStatusQueryScope.Submission,
                 "2026100600000003", submissionNumber: "S00001");

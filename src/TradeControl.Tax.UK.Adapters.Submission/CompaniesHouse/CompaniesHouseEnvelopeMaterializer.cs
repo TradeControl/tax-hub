@@ -200,6 +200,100 @@ public sealed class CompaniesHouseEnvelopeMaterializer(ISecretProvider secrets)
             CompaniesHouseMaterializedEnvelope.MaterializedEvidence);
     }
 
+    public Task<CompaniesHouseMaterializedEnvelope> MaterializeRetainedLiveAsync(
+        ReadOnlyMemory<byte> previewContent,
+        string previewSha256,
+        ReadOnlyMemory<byte> accountsContent,
+        string accountsSha256,
+        string submissionNumber,
+        string transactionId,
+        CancellationToken cancellationToken = default) =>
+        MaterializeRetainedLiveCoreAsync(previewContent, previewSha256, accountsContent,
+            accountsSha256, submissionNumber, transactionId, cancellationToken);
+
+    private async Task<CompaniesHouseMaterializedEnvelope> MaterializeRetainedLiveCoreAsync(
+        ReadOnlyMemory<byte> previewContent,
+        string previewSha256,
+        ReadOnlyMemory<byte> accountsContent,
+        string accountsSha256,
+        string submissionNumber,
+        string transactionId,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateTransactionId(transactionId);
+        if (previewContent.IsEmpty || accountsContent.IsEmpty
+            || !IsSha256(previewSha256) || !IsSha256(accountsSha256)
+            || !string.Equals(Convert.ToHexString(SHA256.HashData(previewContent.Span)), previewSha256,
+                StringComparison.Ordinal)
+            || !string.Equals(Convert.ToHexString(SHA256.HashData(accountsContent.Span)), accountsSha256,
+                StringComparison.Ordinal))
+            throw new InvalidOperationException("The retained Companies House evidence failed digest verification.");
+        if (submissionNumber.Length != 6 || submissionNumber.Any(value => !char.IsAsciiLetterOrDigit(value)))
+            throw new ArgumentException("A six-character Companies House submission number is required.",
+                nameof(submissionNumber));
+
+        using var presenterId = await secrets.ResolveAsync(
+            CompaniesHouseSecretReferences.LivePresenterId, cancellationToken);
+        using var presenterAuthentication = await secrets.ResolveAsync(
+            CompaniesHouseSecretReferences.LivePresenterAuthentication, cancellationToken);
+        using var packageReferenceSecret = await secrets.ResolveAsync(
+            CompaniesHouseSecretReferences.LivePackageReference, cancellationToken);
+        using var companyAuthenticationSecret = await secrets.ResolveAsync(
+            CompaniesHouseSecretReferences.CompanyAuthentication, cancellationToken);
+
+        var packageReference = Copy(packageReferenceSecret);
+        var companyAuthentication = Copy(companyAuthenticationSecret);
+        if (packageReference.Length != 4 || packageReference.Any(value => !char.IsDigit(value)))
+            throw new InvalidOperationException("The Companies House live package reference must contain four digits.");
+        if (companyAuthentication.Length is < 6 or > 8
+            || companyAuthentication.Any(value => !char.IsAsciiLetterOrDigit(value)))
+            throw new InvalidOperationException("The company authentication code must contain six to eight letters or digits.");
+
+        using var input = new MemoryStream(previewContent.ToArray(), writable: false);
+        var document = SecureXml.Parse(input);
+        var root = document.Root ?? throw new InvalidDataException("The Companies House preview has no document element.");
+        var header = Required(root, GovTalk + "Header");
+        var messageDetails = Required(header, GovTalk + "MessageDetails");
+        var formHeader = Required(root.Descendants(Form + "FormSubmission").SingleOrDefault(), Form + "FormHeader");
+        if (header.Element(GovTalk + "SenderDetails") is not null
+            || messageDetails.Element(GovTalk + "TransactionID") is not null
+            || messageDetails.Element(GovTalk + "GatewayTest") is not null
+            || formHeader.Element(Form + "CompanyAuthenticationCode") is not null)
+            throw new InvalidOperationException("The retained Companies House preview already contains transport-time values.");
+
+        var submission = Required(formHeader, Form + "SubmissionNumber");
+        if (submission.Value != "000000")
+            throw new InvalidOperationException("The retained Companies House preview does not contain the review submission marker.");
+        submission.Value = submissionNumber;
+        AddTransportHeader(header, messageDetails, transactionId, "0",
+            Md5Hex(presenterId), Md5Hex(presenterAuthentication));
+        var packageReferenceElement = Required(formHeader, Form + "PackageReference");
+        packageReferenceElement.Value = packageReference;
+        packageReferenceElement.AddBeforeSelf(
+            new XElement(Form + "CompanyAuthenticationCode", companyAuthentication));
+
+        var encodedAccounts = Required(root.Descendants(Form + "Document").SingleOrDefault(), Form + "Data").Value;
+        byte[] decodedAccounts;
+        try
+        {
+            decodedAccounts = Convert.FromBase64String(encodedAccounts);
+        }
+        catch (FormatException exception)
+        {
+            throw new InvalidDataException("The Companies House accounts attachment is not valid base64.", exception);
+        }
+        if (!decodedAccounts.AsSpan().SequenceEqual(accountsContent.Span)
+            || !string.Equals(Convert.ToHexString(SHA256.HashData(decodedAccounts)), accountsSha256,
+                StringComparison.Ordinal))
+            throw new InvalidOperationException("Credential materialisation changed the retained accounts attachment.");
+
+        var content = Serialize(document);
+        return new(ImmutableArray.CreateRange(content), previewSha256,
+            Convert.ToHexString(SHA256.HashData(content)), accountsSha256,
+            CompaniesHouseMaterializedEnvelope.MaterializedEvidence);
+    }
+
     public async Task<CompaniesHouseMaterializedGatewayRequest> MaterializeStatusRequestTestAsync(
         CompaniesHouseStatusQueryScope scope,
         string transactionId,
@@ -225,6 +319,28 @@ public sealed class CompaniesHouseEnvelopeMaterializer(ISecretProvider secrets)
             Md5Hex(presenterAuthentication));
     }
 
+    public async Task<CompaniesHouseMaterializedGatewayRequest> MaterializeStatusRequestLiveAsync(
+        CompaniesHouseStatusQueryScope scope,
+        string transactionId,
+        string? submissionNumber = null,
+        string? companyNumber = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateTransactionId(transactionId);
+
+        using var presenterIdSecret = await secrets.ResolveAsync(
+            CompaniesHouseSecretReferences.LivePresenterId, cancellationToken);
+        using var presenterAuthentication = await secrets.ResolveAsync(
+            CompaniesHouseSecretReferences.LivePresenterAuthentication, cancellationToken);
+
+        var presenterId = Copy(presenterIdSecret);
+        var preview = new CompaniesHouseEnvelopeSerializer().SerializeStatusRequest(
+            new CompaniesHouseSubmissionStatusRequest(presenterId, scope, submissionNumber, companyNumber));
+        return MaterializeGatewayRequest(preview, CompaniesHouseGatewayOperation.GetSubmissionStatus,
+            transactionId, "0", Md5Hex(presenterIdSecret), Md5Hex(presenterAuthentication));
+    }
+
     public async Task<CompaniesHouseMaterializedGatewayRequest> MaterializeStatusAcknowledgementTestAsync(
         string transactionId,
         CancellationToken cancellationToken = default)
@@ -243,6 +359,23 @@ public sealed class CompaniesHouseEnvelopeMaterializer(ISecretProvider secrets)
         return MaterializeGatewayRequest(preview, CompaniesHouseGatewayOperation.StatusAck,
             transactionId, CopyAndValidateTestFlag(testFlagSecret), Md5Hex(presenterId),
             Md5Hex(presenterAuthentication));
+    }
+
+    public async Task<CompaniesHouseMaterializedGatewayRequest> MaterializeStatusAcknowledgementLiveAsync(
+        string transactionId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateTransactionId(transactionId);
+
+        using var presenterId = await secrets.ResolveAsync(
+            CompaniesHouseSecretReferences.LivePresenterId, cancellationToken);
+        using var presenterAuthentication = await secrets.ResolveAsync(
+            CompaniesHouseSecretReferences.LivePresenterAuthentication, cancellationToken);
+
+        var preview = new CompaniesHouseEnvelopeSerializer().SerializeStatusAcknowledgement();
+        return MaterializeGatewayRequest(preview, CompaniesHouseGatewayOperation.StatusAck,
+            transactionId, "0", Md5Hex(presenterId), Md5Hex(presenterAuthentication));
     }
 
     private static void ValidatePackage(PreparedSubmissionPackage package, string transactionId)

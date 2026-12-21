@@ -37,6 +37,20 @@ public static class CompaniesHouseOfficialTestGatewayFactory
     }
 }
 
+public static class CompaniesHouseProductionGatewayFactory
+{
+    public const string ProductionEvidence = "LIVE COMPANIES HOUSE GATEWAY";
+
+    public static ICompaniesHouseXmlGatewaySession Create(CompaniesHouseHttpGatewayOptions? options = null)
+    {
+        var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+        return new CompaniesHouseOfficialTestHttpGateway(http, options, ProductionEvidence);
+    }
+}
+
 public sealed record CompaniesHouseHttpGatewayOptions(
     int MaximumResponseBytes = 1_048_576,
     TimeSpan? RequestTimeout = null)
@@ -53,8 +67,8 @@ public sealed record CompaniesHouseHttpGatewayOptions(
 }
 
 /// <summary>
-/// Production-shaped test transport. It remains internal and is not composed by any host;
-/// Increment 3 exercises it only with a recording HTTP handler.
+/// Pinned Companies House XML Gateway transport. The materialized request's GatewayTest value and
+/// the host-selected factory distinguish official-test traffic from explicitly enabled live traffic.
 /// </summary>
 internal sealed class CompaniesHouseOfficialTestHttpGateway : ICompaniesHouseXmlGatewaySession
 {
