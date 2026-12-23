@@ -171,6 +171,17 @@ Assert(negativePresentedFact.Value == "35,000.50"
 Assert(filletedText.Contains("Jane Director", StringComparison.Ordinal)
     && filletedText.Contains("These accounts have been prepared in accordance with the micro-entity provisions.", StringComparison.Ordinal),
     "The visible accounts omit their approval or statutory statements.");
+Assert(filletedText.Contains("FRS 105 historical cost basis", StringComparison.Ordinal)
+       && filletedText.Contains("Interest free and repayable on demand", StringComparison.Ordinal)
+       && filletedText.Contains("Outstanding at year end", StringComparison.Ordinal),
+    "The visible accounts omit the reviewed accounting policy or director-advance note.");
+Assert(filletedReport.Facts.Any(x => x.Concept.LocalName == "GeneralDescriptionBasisMeasurementUsedInPreparingFinancialStatements")
+       && filletedReport.Facts.Count(x => x.Concept.LocalName == "AdvancesCreditsDirectors") == 2
+       && filletedReport.Facts.Any(x => x.Concept.LocalName == "AdvancesCreditsMadeInPeriodDirectors"
+                                        && x.Value is XbrlValue.Monetary { Value: 10000m })
+       && filletedReport.Facts.Any(x => x.Concept.LocalName == "AdvancesCreditsRepaidInPeriodDirectors"
+                                        && x.Value is XbrlValue.Monetary { Value: 7000m }),
+    "The reviewed accounting policy or director-advance movements are absent from the FRC 2026 fact set.");
 Assert(filletedXml.Descendants(ix + "nonFraction").Count() + filletedXml.Descendants(ix + "nonNumeric").Count()
     == filletedReport.Facts.Count, "The visible statutory accounts do not render every projected fact exactly once.");
 Assert(filletedReport.Facts.Any(x => x.Concept.LocalName == "StatementThatAccountsHaveBeenPreparedInAccordanceWithProvisionsSmallCompaniesRegime"),
@@ -268,7 +279,7 @@ var serviceSerializer = new CorporationTaxServiceRootSerializer();
 var serviceRoot = serviceSerializer.Serialize(ctPackage);
 Assert(serviceRoot.Content.SequenceEqual(serviceSerializer.Serialize(ctPackage).Content),
     "Corporation Tax service-root serialization is not deterministic.");
-Assert(serviceRoot.Sha256 == "6EAF0C1A0A1A85452FBCA2449498723BB614C508FF99E0E13FEA720043FDFC87",
+Assert(serviceRoot.Sha256 == "5877EF3864D575DC3A6EEB95B8558E85E11A0074CE4CD78DE3826520494DEEBF",
     $"The reviewed CT600 service-root golden changed to {serviceRoot.Sha256}.");
 Assert(fullIx.Sha256 == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fullIx.Content))
     && computationIx.Sha256 == Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(computationIx.Content)),

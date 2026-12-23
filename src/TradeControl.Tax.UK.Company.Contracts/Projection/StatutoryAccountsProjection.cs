@@ -49,6 +49,7 @@ public sealed class StatutoryAccountsProjection
             Money("CapitalAndReserves", instant, accounts.BalanceSheet.CapitalAndReserves.Current, gbp),
             Integer("AverageEmployees", duration, accounts.Notes.AverageEmployees),
             Text("PrincipalActivity", duration, accounts.Notes.PrincipalActivity),
+            Text("AccountingPolicies", duration, accounts.Notes.AccountingPolicies),
             // These date-valued facts describe the current accounting period. Their values are the
             // approval/start dates, while their XBRL context must identify the current period end.
             Date("AccountsApprovedOn", instant, accounts.Approval.ApprovedOn),
@@ -65,6 +66,22 @@ public sealed class StatutoryAccountsProjection
             Text("MembersNoAudit", duration, "The members have not required the company to obtain an audit in accordance with section 476 of the Companies Act 2006."),
             Text("DirectorsResponsibilities", duration, "The directors acknowledge their responsibilities for complying with the requirements of the Act with respect to accounting records and the preparation of accounts.")
         };
+
+        if (accounts.Notes.DirectorAdvances.Count > 0)
+        {
+            facts.Add(Text("DirectorAdvancesDescription", duration,
+                string.Join("; ", accounts.Notes.DirectorAdvances.Select(advance =>
+                    $"{advance.DirectorName}: {advance.Terms}"))));
+            facts.Add(Money("DirectorAdvancesOutstanding", instant,
+                accounts.Notes.DirectorAdvances.Sum(advance => advance.ClosingBalance), gbp));
+            facts.Add(Money("DirectorAdvancesMade", duration,
+                accounts.Notes.DirectorAdvances.Sum(advance => advance.Advances), gbp));
+            facts.Add(Money("DirectorAdvancesRepaid", duration,
+                accounts.Notes.DirectorAdvances.Sum(advance => advance.Repayments), gbp));
+            if (comparativeInstant is not null)
+                facts.Add(Money("DirectorAdvancesOutstanding", comparativeInstant,
+                    accounts.Notes.DirectorAdvances.Sum(advance => advance.OpeningBalance), gbp));
+        }
 
         if (accounts.Revision is { } revision)
         {

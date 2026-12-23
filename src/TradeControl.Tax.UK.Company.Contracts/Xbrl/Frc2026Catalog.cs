@@ -13,6 +13,8 @@ public static class Frc2026Catalog
         new(key, new(BusinessNamespace, localName), dataType, periodType, false);
     private static TaxonomyConcept DirectorsReport(string key, string localName) =>
         new(key, new(DirectorsReportNamespace, localName), "string", "duration", false);
+    private static TaxonomyConcept DirectorsReportMoney(string key, string localName, string periodType) =>
+        new(key, new(DirectorsReportNamespace, localName), "monetary", periodType, true);
 
     public static TaxonomyContract MicroEntity { get; } = new(
         Release,
@@ -43,6 +45,11 @@ public static class Frc2026Catalog
             ["CapitalAndReserves"] = Concept("CapitalAndReserves", "Equity", "monetary", "instant"),
             ["AverageEmployees"] = Concept("AverageEmployees", "AverageNumberEmployeesDuringPeriod", "integer", "duration", false),
             ["PrincipalActivity"] = Business("PrincipalActivity", "DescriptionPrincipalActivities", "string"),
+            ["AccountingPolicies"] = Concept("AccountingPolicies", "GeneralDescriptionBasisMeasurementUsedInPreparingFinancialStatements", "string", "duration", false),
+            ["DirectorAdvancesDescription"] = DirectorsReport("DirectorAdvancesDescription", "GeneralDescriptionAdvancesCreditsToDirectorsIncludingTermsInterestRates"),
+            ["DirectorAdvancesOutstanding"] = DirectorsReportMoney("DirectorAdvancesOutstanding", "AdvancesCreditsDirectors", "instant"),
+            ["DirectorAdvancesMade"] = DirectorsReportMoney("DirectorAdvancesMade", "AdvancesCreditsMadeInPeriodDirectors", "duration"),
+            ["DirectorAdvancesRepaid"] = DirectorsReportMoney("DirectorAdvancesRepaid", "AdvancesCreditsRepaidInPeriodDirectors", "duration"),
             ["AccountsApprovedOn"] = Concept("AccountsApprovedOn", "DateAuthorisationFinancialStatementsForIssue", "date", "instant", false),
             ["PeriodStart"] = Business("PeriodStart", "StartDateForPeriodCoveredByReport", "date", "instant"),
             ["PeriodEnd"] = Business("PeriodEnd", "EndDateForPeriodCoveredByReport", "date", "instant"),

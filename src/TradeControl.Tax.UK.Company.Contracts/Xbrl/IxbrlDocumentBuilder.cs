@@ -211,9 +211,32 @@ public sealed class IxbrlDocumentBuilder
                 new XElement(Xhtml + "p", Tagged("SignificantAmendments")),
                 new XElement(Xhtml + "p", "Revision approved on ", Tagged("RevisionApprovedOn"))));
         }
-        content.Add(new XElement(Xhtml + "div", new XElement(Xhtml + "h2", "Notes"),
+        var notes = new XElement(Xhtml + "div", new XElement(Xhtml + "h2", "Notes"),
             new XElement(Xhtml + "p", new XElement(Xhtml + "strong", "Principal activity: "), Tagged("PrincipalActivity")),
-            new XElement(Xhtml + "p", new XElement(Xhtml + "strong", "Average number of employees: "), Tagged("AverageEmployees"))));
+            new XElement(Xhtml + "p", new XElement(Xhtml + "strong", "Accounting policies: "), Tagged("AccountingPolicies")),
+            new XElement(Xhtml + "p", new XElement(Xhtml + "strong", "Average number of employees: "), Tagged("AverageEmployees")));
+        if (Find("DirectorAdvancesDescription") is { } directorAdvanceDescription)
+        {
+            notes.Add(
+                new XElement(Xhtml + "p", new XElement(Xhtml + "strong", "Director advances and credits: "),
+                    render(directorAdvanceDescription)),
+                new XElement(Xhtml + "table", new XAttribute("class", "accounts"),
+                    new XElement(Xhtml + "thead", new XElement(Xhtml + "tr",
+                        new XElement(Xhtml + "th", string.Empty),
+                        new XElement(Xhtml + "th", currentDate.Year, " ", CurrencyUnitLabel(presentation.Currency)),
+                        comparativeDate is null ? null : new XElement(Xhtml + "th", comparativeDate.Value.Year, " ", CurrencyUnitLabel(presentation.Currency)))),
+                    new XElement(Xhtml + "tbody",
+                        new XElement(Xhtml + "tr", new XElement(Xhtml + "td", "Outstanding at year end"),
+                            new XElement(Xhtml + "td", TaggedAmount("DirectorAdvancesOutstanding", x => InstantOn(x, currentDate))),
+                            comparativeDate is null ? null : new XElement(Xhtml + "td", TaggedAmount("DirectorAdvancesOutstanding", x => InstantOn(x, comparativeDate.Value)))),
+                        new XElement(Xhtml + "tr", new XElement(Xhtml + "td", "Advances or credits made in the year"),
+                            new XElement(Xhtml + "td", TaggedAmount("DirectorAdvancesMade", x => DurationEndingOn(x, currentDate))),
+                            comparativeDate is null ? null : new XElement(Xhtml + "td", string.Empty)),
+                        new XElement(Xhtml + "tr", new XElement(Xhtml + "td", "Repaid in the year"),
+                            new XElement(Xhtml + "td", TaggedAmount("DirectorAdvancesRepaid", x => DurationEndingOn(x, currentDate))),
+                            comparativeDate is null ? null : new XElement(Xhtml + "td", string.Empty)))));
+        }
+        content.Add(notes);
         content.Add(new XElement(Xhtml + "div", new XAttribute("class", "signature"),
             new XElement(Xhtml + "p", "Approved by the board on ", Tagged("AccountsApprovedOn")),
             new XElement(Xhtml + "p", Tagged("DirectorSigning"), presentation.SigningDirectorName, ", Director")));
